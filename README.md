@@ -2,9 +2,10 @@
 
 A Claude Code mod: a live, git-log-style task graph in a pane beside the chat,
 which you and Claude edit together. Claude records the outcomes you ask for as
-tasks, shaped as a tree of phases with their dependencies wired (`blockedBy`),
-claims each task before working on it (several at once when work runs in
-parallel) and completes it when done; you can
+tasks, shaped as a tree of phases with their dependencies wired (`blockedBy`)
+(and, on leaving plan mode, the approved plan's jobs), claims each task before
+working on it (several at once when work runs in parallel) and completes it
+when done; you can
 reorder, edit, cancel or "work on next" any task from the pane, and Claude is
 told what you changed.
 
@@ -31,6 +32,8 @@ reopens it.
   last saw it (your edits in the pane, a new session, or after a compaction or
   `/clear`). Claude's own edits come back in its tool results instead.
 - Native `TaskCreate` / `TaskUpdate` / `TaskList` write to the same graph.
+- When plan mode ends with a plan, one short note is appended to the engine's exit
+  note asking Claude to summarize the plan into a few high-level tasks first.
 
 ## Contributing
 
