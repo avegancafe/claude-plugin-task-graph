@@ -44,6 +44,8 @@ const engine = (
     return { value: text }
   })
   on('tool.call', () => ({ result: 'ran' }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
 
   return clock
 }
@@ -572,4 +574,88 @@ test('an approved plan asks once, through ExitPlanMode, and never for a rejected
   expect(await approve()).toBe('')
   answer = { deny: 'no' }
   expect(await approve()).toBe('')
+})
+
+const turn = (turnId: string) => ({
+  start: ($: any) => $.turn.start({ text: 'go', turnId }),
+  end: ($: any, isAborted = false) =>
+    $.turn.complete({ turnId, answer: '', durationMs: 1, isAborted, reason: isAborted ? 'aborted' : 'answer' }),
+})
+
+const work = async ($: any, times: number) => {
+  const notes: string[] = []
+  for (let i = 0; i < times; i++) {
+    const ran = (await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts' })) as { context?: string[] }
+    notes.push(...(ran.context ?? []))
+  }
+
+  return notes.join('\n')
+}
+
+test('real work with nothing claimed is nudged once a turn, and not under a claim', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  const one = turn('turn-1')
+  await one.start($)
+  expect(await work($, 4)).toBe('')
+  const nudged = await work($, 1)
+  expect(nudged).toContain('real work with nothing claimed')
+  expect(await work($, 10)).toBe('')
+  await one.end($)
+  // A new turn under a claim is left alone.
+  const two = turn('turn-2')
+  await two.start($)
+  await tg($, 'tg_add', { title: 'Ship it' })
+  await tg($, 'tg_claim', { id: 't1' })
+  expect(await work($, 10)).toBe('')
+  await two.end($)
+  // Subagents' work never counts.
+  const three = turn('turn-3')
+  await three.start($)
+  await tg($, 'tg_complete', { id: 't1' })
+  for (let i = 0; i < 10; i++) await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'sub' } as any)
+  expect(await work($, 4)).toBe('')
+})
+
+test('the next prompt hears what the last turn left untidy, once', async ($, on) => {
+  engine(on)
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  const ask = async (text: string) => ((await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })) as { context?: string[] }).context?.join('\n') ?? ''
+  await ask('first')
+  // Work the graph never heard of.
+  const one = turn('turn-1')
+  await one.start($)
+  await work($, 6)
+  await one.end($)
+  expect(await ask('next')).toContain('Last turn you made 6 edits or commands without touching the shared task graph')
+  // A claim left in progress, and a parent whose children are all done.
+  const two = turn('turn-2')
+  await two.start($)
+  await tg($, 'tg_add', { title: 'Release', children: [{ title: 'Notes written' }, { title: 'Tag pushed' }] })
+  await tg($, 'tg_claim', { id: 't2' })
+  await tg($, 'tg_complete', { id: 't2' })
+  await tg($, 'tg_claim', { id: 't3' })
+  await two.end($)
+  const told = await ask('and then')
+  expect(told).not.toContain('without touching')
+  expect(told).toContain('Still in progress after last turn: t3 "Tag pushed"')
+  // Said once: the same state is not repeated.
+  const three = turn('turn-3')
+  await three.start($)
+  await tg($, 'tg_complete', { id: 't3' })
+  await three.end($)
+  const parent = await ask('again')
+  expect(parent).not.toContain('Still in progress')
+  expect(parent).toContain('Every child of t1 "Release" is done')
+  const four = turn('turn-4')
+  await four.start($)
+  await four.end($)
+  expect(await ask('quiet')).toBe('')
+  // An interrupted turn is not reported.
+  const five = turn('turn-5')
+  await five.start($)
+  await work($, 6)
+  await five.end($, true)
+  expect(await ask('after interrupt')).not.toContain('Last turn')
 })

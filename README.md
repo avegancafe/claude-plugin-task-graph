@@ -34,6 +34,11 @@ reopens it.
 - Native `TaskCreate` / `TaskUpdate` / `TaskList` write to the same graph.
 - When plan mode ends with a plan, one short note is appended to the engine's exit
   note asking Claude to summarize the plan into a few high-level tasks first.
+- Two short reminders, each sent only when needed: one line on a tool result
+  when Claude has made five or more edits or commands in a turn with nothing
+  claimed (once per turn), and one line on the next prompt when a turn did
+  work the graph never heard of, left a claim in progress, or left a parent
+  whose children are all done (each mentioned once).
 
 ## Contributing
 
