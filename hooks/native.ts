@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
 
 import type { Graph, Task } from '../types'
-import { addTask, cancel, claim, complete, describe, emptyGraph, summarizeChanges, unseen, updateTask, walk } from './store'
+import { addTask, cancel, claim, complete, describe, emptyGraph, release, summarizeChanges, unseen, updateTask, walk } from './store'
 import type { Result } from './store'
 import { highlight, mutate, seen } from './state'
 
@@ -35,6 +35,8 @@ const toStatus = (value: Graph, id: string, status: string, now: number): Result
   if (status === 'in_progress') return claim(value, id, now)
   if (status === 'completed') return complete(value, id, 'claude', now)
   if (status === 'deleted') return cancel(value, id, 'claude', now)
+  // Claiming no longer sets other work aside, so pending has to.
+  if (status === 'pending' && task.status === 'in_progress') return release(value, id, now)
 
   return { ok: true, graph: value, task }
 }
@@ -199,16 +201,17 @@ const PROTOCOL = [
   'A shared task graph is open beside this conversation. The human edits it too, and it is the authoritative plan.',
   '- Use the mcp__task-graph__tg_* tools (or TaskCreate/TaskUpdate/TaskList, which write to the same graph). The tg_* tools are deferred: load them with ToolSearch ("select:mcp__task-graph__tg_next,mcp__task-graph__tg_add,...") before the first call.',
   '- The graph is attached to a prompt only when it changed since you last saw it; call tg_next to read it any other time.',
-  "- Record work as you discover it: when the human asks for something, add it as a task (tg_add) before starting, unless it is a quick question or a few tool calls. When you find another outcome worth doing (a follow-up, a bug spotted in passing, a piece the human might hand off), add it then: don't wait to be asked, and don't start it unless it is in scope.",
-  '- Keep it high level: one task per outcome the human would recognize (a feature, a fix, a question answered), titled by the result, not the action. Add subtasks only for pieces the human might reorder, cancel or hand off on their own, rarely more than a handful.',
+  "- The graph exists to show dependencies and phases, not to be a flat to-do list. When the human asks for real work (not a quick question or a few tool calls), shape it before starting: one task per outcome the human would recognize, titled by the result.",
+  '- Phases or batches are parent nodes with their tasks nested under them. Wire blockedBy for every real ordering (batch 2 blocked by batch 1); work that can run in parallel is siblings with no blocker between them. More than about five siblings under one parent usually means a grouping level is missing. tg_add takes `children` to add a whole tree in one call.',
+  "- When you find another outcome worth doing (a follow-up, a bug spotted in passing, a piece the human might hand off), add it where it belongs in the tree: don't wait to be asked, and don't start it unless it is in scope. Fix a wrong shape with tg_update (parentId, blockedBy) rather than canceling and re-adding.",
   '- Never put your step-by-step checklist here (reading files, running tests, committing, re-checking state): that belongs in your own plan list, which the graph does not mirror.',
   '- Before choosing new work, call tg_next: the human may have canceled, edited or reordered tasks. Never work on a canceled task.',
-  '- Claim a task (tg_claim) before working on it, add a subtask (tg_add with parentId) when a real piece of work turns up, and complete with tg_complete.',
+  '- Claim a task (tg_claim) before working on it; claim every task that is running in parallel. Complete each with tg_complete, and complete a parent once its children are done: parents do not complete themselves, and whatever it blocks waits on it.',
   '- When a task changed while you worked on it, re-read it and meet its current acceptance criteria before completing it.',
 ].join('\n')
 
 const EMPTY =
-  'The shared task graph is empty. If this request is real work (not a quick question), add the outcome(s) it asks for with tg_add before starting.'
+  'The shared task graph is empty. If this request is real work (not a quick question), shape it with tg_add before starting: phases as parents with their tasks nested, blockedBy for real ordering.'
 
 /**
  * What hooks/mark-compacted.sh wrote for this session's latest compaction, or ''

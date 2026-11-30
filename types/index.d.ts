@@ -39,6 +39,12 @@ export type Graph = {
   rev: number
   nextId: number
   claim: Claim | null
+  /**
+   * Every task Claude holds in progress, with the revision it observed. HEAD
+   * (`claim`) is the latest of them; parallel work keeps the others claimed.
+   * Absent in graphs saved before 0.3.0.
+   */
+  claimed?: Record<string, number>
   /** "Work on this next": put first in the eligible queue. */
   nextUp: string | null
   changes: Change[]
