@@ -395,7 +395,13 @@ test('the protocol reaches the model on the first prompt and again after each co
   await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
   const ask = async (text: string) => ((await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })) as { context?: string[] }).context?.join('\n') ?? ''
   const PROTOCOL_LINE = 'A shared task graph is open beside this conversation'
-  expect(await ask('build the thing')).toContain(PROTOCOL_LINE)
+  const first = await ask('build the thing')
+  expect(first).toContain(PROTOCOL_LINE)
+  // The graph is for phases and dependencies, not a flat list.
+  expect(first).toContain('show dependencies and phases, not to be a flat to-do list')
+  expect(first).toContain('Phases or batches are parent nodes')
+  expect(first).toContain('Wire blockedBy for every real ordering')
+  expect(first).toContain('phases as parents with their tasks nested')
   expect(await ask('still going')).not.toContain(PROTOCOL_LINE)
   files['/data/compacted-session-a'] = '100-1'
   const after = await ask('after compact')
@@ -420,4 +426,113 @@ test('the protocol reaches the model again after a /clear or a /resume', async (
   expect(await ask('still going')).not.toContain(PROTOCOL_LINE)
   await $.session.end({ reason: 'resume', sessionId: 'session-a', resume: { id: 'session-a' } } as never)
   expect(await ask('after resume')).toContain(PROTOCOL_LINE)
+})
+
+test('tg_update moves a task under another, back to the top level, never under itself', async ($, on) => {
+  engine(on)
+  await plan($)
+  await tg($, 'tg_add', { title: 'Create models', parentId: 't2' })
+  const moved = await tg($, 'tg_update', { id: 't3', parentId: 't2' })
+  expect(moved.result).toContain('t3 [pending] r2 Integration tests (under t2)')
+  // Last among its new siblings.
+  expect(moved.result!.indexOf('t4 [pending]')).toBeLessThan(moved.result!.indexOf('t3 [pending]'))
+  const top = await tg($, 'tg_update', { id: 't3', parentId: '' })
+  expect(top.result).toContain('t3 [pending] r3 Integration tests\n')
+  const loop = await tg($, 'tg_update', { id: 't2', parentId: 't4' })
+  expect(loop.deny).toContain('cannot be moved under its own subtree')
+  const self = await tg($, 'tg_update', { id: 't2', parentId: 't2' })
+  expect(self.deny).toContain('cannot be moved under its own subtree')
+  expect((await tg($, 'tg_update', { id: 't3', parentId: 't9' })).deny).toContain('No task t9')
+})
+
+test('parallel claims all stay in progress, and each is checked for human edits', async ($, on) => {
+  engine(on)
+  await plan($)
+  await tg($, 'tg_claim', { id: 't1' })
+  const second = await tg($, 'tg_claim', { id: 't2' })
+  expect(second.result).toContain('t1 [in_progress]')
+  expect(second.result).toContain('t2 [in_progress] r2 Backend implementation ← HEAD')
+  // A human edit to the earlier claim, not HEAD, still has to be reconciled.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'row-t1' })
+  await ui.press({ key: 'act-edit-t1' })
+  await ui.input({ key: 'm-acc', text: 'schema reviewed', kind: 'change' })
+  await ui.press({ key: 'm-save' })
+  await ui.unmount()
+  expect((await tg($, 'tg_complete', { id: 't1' })).deny).toContain('changed since you claimed it')
+  // Completing HEAD hands HEAD to the other claim.
+  const done = await tg($, 'tg_complete', { id: 't2' })
+  expect(done.result).toContain('t1 [in_progress] r3 Design schema ← HEAD')
+  const released = await tg($, 'tg_release', { id: 't1' })
+  expect(released.result).toContain('t1 [pending] r4 Design schema\n')
+  // Native pending sets a claim aside too.
+  await tg($, 'tg_claim', { id: 't3' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: 't3', status: 'pending' })
+  expect((await tg($, 'tg_get', { id: 't3' })).result).toContain('t3 [pending]')
+  // HEAD never falls back onto a claim the human canceled.
+  await tg($, 'tg_claim', { id: 't1' })
+  await tg($, 'tg_claim', { id: 't3' })
+  const ui2 = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // The drawer kept open from the edit above may already show t1's actions.
+  if ((await ui2.find({ key: 'act-cancel-t1' })) === undefined) await ui2.press({ key: 'row-t1' })
+  await ui2.press({ key: 'act-cancel-t1' })
+  await ui2.unmount()
+  await tg($, 'tg_complete', { id: 't3' })
+  expect((await tg($, 'tg_next', { includeCanceled: true })).result).not.toContain('← HEAD')
+})
+
+test('a blocked phase holds back everything under it', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await tg($, 'tg_add', { title: 'Batch 1', children: [{ title: 'Ticket A' }] })
+  await tg($, 'tg_add', { title: 'Batch 2', blockedBy: ['t1'], children: [{ title: 'Ticket B' }] })
+  // Ticket B sits under the blocked Batch 2, so it is not offered.
+  expect((await tg($, 'tg_next')).result).toMatch(/Eligible next, in order: t2$/)
+  await tg($, 'tg_complete', { id: 't2' })
+  // The batch parent must be completed too.
+  expect((await tg($, 'tg_next')).result).toContain('Eligible next, in order: t1')
+  await tg($, 'tg_complete', { id: 't1' })
+  expect((await tg($, 'tg_next')).result).toContain('Eligible next, in order: t4')
+  // A phase blocked by its own descendant leaves that descendant workable.
+  await tg($, 'tg_add', { title: 'Release', children: [{ title: 'Write notes' }] })
+  await tg($, 'tg_update', { id: 't5', blockedBy: ['t6'] })
+  expect((await tg($, 'tg_next')).result).toContain('Eligible next, in order: t4, t6')
+})
+
+test('tg_add builds a whole tree in one call, with blockers by key, or nothing at all', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  const added = await tg($, 'tg_add', {
+    title: 'Customer tickets',
+    children: [
+      { title: 'Batch 1', key: 'b1', children: [{ title: 'Ticket A' }, { title: 'Ticket B' }] },
+      { title: 'Batch 2', key: 'b2', blockedBy: ['b1'], children: [{ title: 'Ticket C' }] },
+      { title: 'Batch 3', blockedBy: ['b2'], children: [{ title: 'Ticket D' }] },
+    ],
+  })
+  expect(added.result).toContain('Added t1 with 7 task(s) under it')
+  expect(added.result).toContain('t3 [pending] r1 Ticket A (under t2)')
+  expect(added.result).toContain('t5 [pending] r1 Batch 2 (under t1) blocked by t2')
+  expect(added.result).toContain('t7 [pending] r1 Batch 3 (under t1) blocked by t5')
+  expect(added.result).toContain('Eligible next, in order: t3, t4')
+  // A bad node refuses the whole call.
+  const refused = await tg($, 'tg_add', { title: 'More', children: [{ title: 'Fine' }, { title: 'Broken', blockedBy: ['nope'] }] })
+  expect(refused.deny).toContain('No task nope')
+  expect(refused.deny).not.toContain('More')
+  const cycle = await tg($, 'tg_add', { title: 'Loop', children: [{ title: 'A', key: 'a', blockedBy: ['b'] }, { title: 'B', key: 'b', blockedBy: ['a'] }] })
+  expect(cycle.deny).toContain('cycle')
+  expect((await tg($, 'tg_add', { title: 'Next' })).result).toContain('Added t9.')
+})
+
+test('canceled tasks are hidden from the model unless asked for', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  await tg($, 'tg_add', { title: 'Old plan', children: [{ title: 'Old step' }] })
+  await tg($, 'tg_add', { title: 'New plan' })
+  const canceled = await tg($, 'tg_cancel', { id: 't1' })
+  expect(canceled.result).not.toContain('Old step')
+  expect(canceled.result).toContain('(2 tasks canceled or under a canceled task hidden; tg_next with includeCanceled shows them.)')
+  const all = await tg($, 'tg_next', { includeCanceled: true })
+  expect(all.result).toContain('t1 [canceled]')
+  expect(all.result).toContain('t2 [pending] r1 Old step (under t1)')
 })

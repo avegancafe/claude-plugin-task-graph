@@ -110,5 +110,7 @@ export async function refreshStatus($: EngineInterface, value: Graph): Promise<v
   const done = all.filter(task => task.status === 'completed').length
   const live = all.filter(task => task.status !== 'canceled').length
   const head = value.claim === null ? undefined : value.tasks[value.claim.taskId]
-  $.ui.status(`tasks ${done}/${live}${head === undefined ? '' : ` · HEAD ${head.title}`}`)
+  const running = all.filter(task => task.status === 'in_progress').length
+  const parallel = running > 1 ? ` · ${running} in progress` : ''
+  $.ui.status(`tasks ${done}/${live}${head === undefined ? '' : ` · HEAD ${head.title}`}${parallel}`)
 }

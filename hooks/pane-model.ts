@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { Draft, DraftFields, Graph, Task } from '../types'
 import { stopNow } from './native'
-import { cancel, complete, emptyGraph, reopen, reorder, updateTask, workNext } from './store'
+import { cancel, complete, emptyGraph, isClaimed, reopen, reorder, updateTask, workNext } from './store'
 import type { Result } from './store'
 import { PANE, mutate } from './state'
 
@@ -154,7 +154,7 @@ export function taskActions($: EngineInterface, task: Task, value: Graph, runnin
         ]),
     { name: 'up', label: 'Up', run: () => human($, (g, now) => reorder(g, task.id, -1, 'human', now)) },
     { name: 'down', label: 'Down', run: () => human($, (g, now) => reorder(g, task.id, 1, 'human', now)) },
-    ...(task.status === 'canceled' && value.claim?.taskId === task.id && running !== null
+    ...(task.status === 'canceled' && isClaimed(value, task.id) && running !== null
       ? [{ name: 'stop', label: 'Stop Claude now', run: () => stopNow($, task), urgent: true }]
       : []),
   ]

@@ -52,22 +52,53 @@ const ancestors = (graph: Graph, task: Task): Task[] => {
   return out
 }
 
+/** Whether an open blocker holds the task, ignoring blockers inside `within`'s subtree. */
+const isWaiting = (graph: Graph, task: Task, within?: string): boolean =>
+  task.blockedBy.some(id => {
+    const blocker = graph.tasks[id]
+    if (blocker === undefined || !isOpen(blocker)) return false
+
+    return within === undefined || !isUnder(graph, within, blocker.id)
+  })
+
+/** The tasks Claude holds in progress, with the revision each was observed at. */
+export const claimedOf = (graph: Graph): Record<string, number> =>
+  graph.claimed ?? (graph.claim === null ? {} : { [graph.claim.taskId]: graph.claim.observedRevision })
+
+export const isClaimed = (graph: Graph, id: string): boolean => id in claimedOf(graph)
+
+/** Drops a claim; HEAD falls back to another task still claimed, or to none. */
+const unclaim = (graph: Graph, id: string, now: number): Graph => {
+  const claimed = { ...claimedOf(graph) }
+  delete claimed[id]
+  if (graph.claim?.taskId !== id) return { ...graph, claimed }
+  // Never onto a task the human canceled or finished meanwhile.
+  const other = Object.keys(claimed).filter(one => graph.tasks[one]?.status === 'in_progress').at(-1)
+
+  return {
+    ...graph,
+    claimed,
+    claim: other === undefined ? null : { taskId: other, startedAt: now, observedRevision: claimed[other]! },
+  }
+}
+
 /**
  * What Claude may claim: pending, under no canceled ancestor, with no open
- * child (a parent is finished after its children) and every blocker done.
+ * child (a parent is finished after its children), every blocker done and no
+ * ancestor waiting on a blocker.
  * "Work on this next" goes first; the rest in graph order.
  */
 export const eligible = (graph: Graph): Task[] => {
   const ready = walk(graph).filter(task => {
     if (task.status !== 'pending') return false
-    if (ancestors(graph, task).some(up => up.status === 'canceled')) return false
+    const ups = ancestors(graph, task)
+    if (ups.some(up => up.status === 'canceled')) return false
     if (children(graph, task.id).some(isOpen)) return false
+    if (isWaiting(graph, task)) return false
 
-    return task.blockedBy.every(id => {
-      const blocker = graph.tasks[id]
-
-      return blocker === undefined || !isOpen(blocker)
-    })
+    // A blocked phase blocks everything under it. A phase blocked by its own
+    // descendant waits on that descendant, which must stay workable.
+    return !ups.some(up => isWaiting(graph, up, up.id))
   })
   const first = ready.findIndex(task => task.id === graph.nextUp)
   if (first > 0) ready.unshift(...ready.splice(first, 1))
@@ -167,6 +198,72 @@ export const addTask = (graph: Graph, input: NewTask, now: number): Result => {
   return { ok: true, graph: next, task: next.tasks[id]! }
 }
 
+/** One node of a tree added in one call; `key` names it for `blockedBy` within the call. */
+export type NewNode = {
+  title: string
+  key?: string
+  description?: string
+  acceptance?: string
+  blockedBy?: string[]
+  children?: NewNode[]
+}
+
+/**
+ * Adds a task with its whole subtree, all or nothing. `blockedBy` may name
+ * existing task ids or the `key` of any node in the same call.
+ */
+export const addTree = (
+  graph: Graph,
+  root: NewNode & { parentId?: string | null },
+  by: Author,
+  now: number,
+): Result & { ids?: string[] } => {
+  // Ids in walk order, so keys resolve before any node is written.
+  const nodes: { node: NewNode; parentKey: number | null }[] = []
+  const collect = (node: NewNode, parentKey: number | null) => {
+    const at = nodes.length
+    nodes.push({ node, parentKey })
+    for (const child of node.children ?? []) collect(child, at)
+  }
+  collect(root, null)
+  const ids = nodes.map((_, at) => `t${graph.nextId + at}`)
+  const keys = new Map<string, string>()
+  for (const [at, { node }] of nodes.entries()) {
+    if (node.key === undefined) continue
+    if (keys.has(node.key)) return { ok: false, error: `The key "${node.key}" is used twice.` }
+    keys.set(node.key, ids[at]!)
+  }
+  const resolved = nodes.map(({ node }) => (node.blockedBy ?? []).map(ref => keys.get(ref) ?? ref))
+  // Each node is added without blockers first, so a blocker later in the tree exists when wired.
+  let next = graph
+  for (const { node, parentKey } of nodes) {
+    const added = addTask(
+      next,
+      {
+        title: node.title,
+        parentId: parentKey === null ? (root.parentId ?? null) : ids[parentKey]!,
+        description: node.description,
+        acceptance: node.acceptance,
+        createdBy: by,
+      },
+      now,
+    )
+    if (!added.ok) return added
+    next = added.graph
+  }
+  for (const [at, blockedBy] of resolved.entries()) {
+    if (blockedBy.length === 0) continue
+    const id = ids[at]!
+    const unknown = blockedBy.find(one => find(next, one) === undefined)
+    if (unknown !== undefined) return missing(unknown)
+    if (createsCycle(next, id, blockedBy)) return { ok: false, error: `That dependency would make a cycle through ${id}.` }
+    // Same call as the add: the task keeps revision 1.
+    next = { ...next, tasks: { ...next.tasks, [id]: { ...next.tasks[id]!, blockedBy } } }
+  }
+
+  return { ok: true, graph: next, task: next.tasks[ids[0]!]!, ids }
+}
+
 export const updateTask = (
   graph: Graph,
   id: string,
@@ -196,11 +293,25 @@ export const updateTask = (
     key => JSON.stringify(patch[key]) !== JSON.stringify(task[key]),
   )
   if (fields.length === 0) return { ok: true, graph, task }
-  const updated: Task = { ...task, ...patch, revision: task.revision + 1 }
-  let next = commit(graph, updated, by, `edited ${fields.join(', ')} of "${updated.title}"`, now)
+  const moved = fields.includes('parentId')
+  const updated: Task = {
+    ...task,
+    ...patch,
+    // A moved task goes last among its new siblings, so orders never collide.
+    ...(moved ? { order: (children(graph, patch.parentId ?? null).at(-1)?.order ?? 0) + 1 } : {}),
+    revision: task.revision + 1,
+  }
+  const edits = fields.filter(key => key !== 'parentId')
+  const where = patch.parentId == null ? 'to the top level' : `under ${patch.parentId}`
+  const summary = [
+    ...(moved ? [`moved "${updated.title}" ${where}`] : []),
+    ...(edits.length === 0 ? [] : [`edited ${edits.join(', ')} of "${updated.title}"`]),
+  ].join('; ')
+  let next = commit(graph, updated, by, summary, now)
   // Claude's own edit of its claimed task is not a change it must reconcile.
-  if (by === 'claude' && next.claim?.taskId === id && next.claim.observedRevision === task.revision) {
-    next = { ...next, claim: { ...next.claim, observedRevision: updated.revision } }
+  if (by === 'claude' && claimedOf(next)[id] === task.revision) {
+    next = { ...next, claimed: { ...claimedOf(next), [id]: updated.revision } }
+    if (next.claim?.taskId === id) next = { ...next, claim: { ...next.claim, observedRevision: updated.revision } }
   }
 
   return { ok: true, graph: next, task: next.tasks[id]! }
@@ -223,21 +334,27 @@ export const claim = (graph: Graph, id: string, now: number, revision?: number):
   if (task.status === 'completed') return { ok: false, error: `Task ${id} is already completed.` }
   const refused = stale(task, revision)
   if (refused !== null) return refused
-  let next = graph
-  const held = graph.claim === null ? undefined : graph.tasks[graph.claim.taskId]
-  if (held !== undefined && held.id !== id && held.status === 'in_progress') {
-    next = setStatus(next, held, 'pending', 'claude', `released "${held.title}"`, now)
-  }
-  const current = next.tasks[id]!
-  next = current.status === 'in_progress' ? next : setStatus(next, current, 'in_progress', 'claude', `claimed "${current.title}"`, now)
+  // Other claims stay in progress: parallel work shows as parallel. HEAD moves here.
+  let next = task.status === 'in_progress' ? graph : setStatus(graph, task, 'in_progress', 'claude', `claimed "${task.title}"`, now)
   const claimed = next.tasks[id]!
   next = {
     ...next,
     claim: { taskId: id, startedAt: now, observedRevision: claimed.revision },
+    claimed: { ...claimedOf(next), [id]: claimed.revision },
     nextUp: next.nextUp === id ? null : next.nextUp,
   }
 
   return { ok: true, graph: next, task: claimed }
+}
+
+/** Claude sets a claimed task aside: back to pending, no longer claimed. */
+export const release = (graph: Graph, id: string, now: number): Result => {
+  const task = find(graph, id)
+  if (task === undefined) return missing(id)
+  let next = task.status === 'in_progress' ? setStatus(graph, task, 'pending', 'claude', `released "${task.title}"`, now) : graph
+  if (isClaimed(next, id)) next = unclaim(next, id, now)
+
+  return { ok: true, graph: next, task: next.tasks[id]! }
 }
 
 /**
@@ -256,7 +373,7 @@ export const complete = (
   if (task.status === 'canceled') return { ok: false, error: `Task ${id} was canceled; it cannot be completed.` }
   if (task.status === 'completed') return { ok: true, graph, task }
   const expected =
-    revision ?? (by === 'claude' && graph.claim?.taskId === id ? graph.claim.observedRevision : undefined)
+    revision ?? (by === 'claude' ? claimedOf(graph)[id] : undefined)
   if (expected !== undefined && expected !== task.revision) {
     const since = graph.changes
       .filter(change => change.taskId === id && change.by === 'human')
@@ -274,7 +391,7 @@ export const complete = (
     }
   }
   let next = setStatus(graph, task, 'completed', by, `completed "${task.title}"`, now)
-  if (next.claim?.taskId === id) next = { ...next, claim: null }
+  if (isClaimed(next, id)) next = unclaim(next, id, now)
 
   return { ok: true, graph: next, task: next.tasks[id]! }
 }
@@ -294,7 +411,8 @@ export const reopen = (graph: Graph, id: string, by: Author, now: number): Resul
   const task = find(graph, id)
   if (task === undefined) return missing(id)
   if (isOpen(task)) return { ok: true, graph, task }
-  const next = setStatus(graph, task, 'pending', by, `reopened "${task.title}"`, now)
+  let next = setStatus(graph, task, 'pending', by, `reopened "${task.title}"`, now)
+  if (isClaimed(next, id)) next = unclaim(next, id, now)
 
   return { ok: true, graph: next, task: next.tasks[id]! }
 }
@@ -352,14 +470,23 @@ const line = (task: Task, graph: Graph): string => {
   return `${task.id} [${task.status}] r${task.revision} ${task.title}${parent}${blocked}${head}`
 }
 
-/** A compact text view of the graph for the model. */
-export const describe = (graph: Graph): string => {
+/**
+ * A compact text view of the graph for the model. Canceled tasks and what is
+ * under them are left out unless asked for, as the pane does.
+ */
+export const describe = (graph: Graph, options: { includeCanceled?: boolean } = {}): string => {
   const all = walk(graph)
   if (all.length === 0) return 'The task graph is empty.'
+  const shown =
+    options.includeCanceled === true
+      ? all
+      : all.filter(task => task.status !== 'canceled' && !ancestors(graph, task).some(up => up.status === 'canceled'))
+  const hidden = all.length - shown.length
   const queue = eligible(graph).map(task => task.id)
 
   return [
-    ...all.map(task => line(task, graph)),
+    ...shown.map(task => line(task, graph)),
+    ...(hidden === 0 ? [] : [`(${hidden} task${hidden === 1 ? '' : 's'} canceled or under a canceled task hidden; tg_next with includeCanceled shows them.)`]),
     `Eligible next, in order: ${queue.length === 0 ? 'none' : queue.join(', ')}`,
   ].join('\n')
 }

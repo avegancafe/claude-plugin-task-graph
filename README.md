@@ -2,7 +2,9 @@
 
 A Claude Code mod: a live, git-log-style task graph in a pane beside the chat,
 which you and Claude edit together. Claude records the outcomes you ask for as
-tasks, claims one before working on it and completes it when done; you can
+tasks, shaped as a tree of phases with their dependencies wired (`blockedBy`),
+claims each task before working on it (several at once when work runs in
+parallel) and completes it when done; you can
 reorder, edit, cancel or "work on next" any task from the pane, and Claude is
 told what you changed.
 

@@ -7,7 +7,7 @@ import { stopNow } from './native'
 import { closeModal, editDraft, human, saveDraft, takeTheirs } from './pane-model'
 import type { Elements } from './pane-model'
 import { PANE } from './state'
-import { cancel, complete, emptyGraph, reopen, workNext } from './store'
+import { cancel, complete, emptyGraph, isClaimed, reopen, workNext } from './store'
 import { terminalDrawer, terminalRow } from './terminal-view'
 
 // The state library lists what a file reads from its own consts, so each file
@@ -138,7 +138,7 @@ export const renderPane = (on: On): void => {
                 <Button key="m-cancel" label="Cancel task" onPress={() => human($, (g, now) => cancel(g, modalTask.id, 'human', now))} />
               </Box>
             )}
-            {modalTask.status === 'canceled' && value.claim?.taskId === modalTask.id && running !== null ? (
+            {modalTask.status === 'canceled' && isClaimed(value, modalTask.id) && running !== null ? (
               <Button key="m-stop" label="Stop Claude now" onPress={() => stopNow($, modalTask)} />
             ) : null}
             <Button key="m-close" label="Close" role="dismiss" onPress={() => closeModal($)} />
