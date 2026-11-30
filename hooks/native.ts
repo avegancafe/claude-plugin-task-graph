@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
 
 import type { Graph, Task } from '../types'
-import { addTask, cancel, claim, complete, describe, emptyGraph, release, summarizeChanges, unseen, updateTask, walk } from './store'
+import { addTask, cancel, children, claim, claimedOf, complete, describe, emptyGraph, isOpen, release, summarizeChanges, unseen, updateTask, walk } from './store'
 import type { Result } from './store'
 import { highlight, mutate, seen } from './state'
 
@@ -240,6 +240,63 @@ const compactionMark = async ($: EngineInterface): Promise<string> => {
   }
 }
 
+// Tools that do real work. Enough of them with nothing claimed means the graph
+// is falling behind what Claude is doing.
+const WORK_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'Agent', 'Task'])
+const NUDGE_AFTER = 5
+
+const NUDGE =
+  'You are doing real work with nothing claimed in the shared task graph. If it is an outcome the human would track, add it where it belongs (tg_add) and claim it (tg_claim); a quick fix or a question needs nothing.'
+
+const isClaimedOpen = (value: Graph): boolean =>
+  Object.keys(claimedOf(value)).some(id => value.tasks[id]?.status === 'in_progress')
+
+/**
+ * What a finished turn left untidy, told once with the next prompt: real work
+ * the graph never heard of, a claim still in progress, a parent whose
+ * children are all done. `told` keeps each claim and parent to one mention.
+ */
+export const turnReport = (value: Graph, work: number, touched: boolean, told: Set<string>): string[] => {
+  const lines: string[] = []
+  // Work under a claim from an earlier turn is accounted for.
+  if (work >= NUDGE_AFTER && !touched && !isClaimedOpen(value)) {
+    lines.push(
+      `Last turn you made ${work} edits or commands without touching the shared task graph. If that was an outcome the human would track, record it (tg_add) and complete it.`,
+    )
+  }
+  const fresh = (task: Task) => {
+    const key = `${task.id}@${task.revision}`
+    if (told.has(key)) return false
+    told.add(key)
+
+    return true
+  }
+  const claimed = Object.keys(claimedOf(value))
+    .map(id => value.tasks[id])
+    .filter((task): task is Task => task?.status === 'in_progress')
+    .filter(fresh)
+  if (claimed.length > 0) {
+    lines.push(
+      `Still in progress after last turn: ${claimed.map(task => `${task.id} "${task.title}"`).join(', ')}. Complete what is done (tg_complete); release what you set aside (tg_release).`,
+    )
+  }
+  const parents = walk(value)
+    .filter(task => {
+      if (!isOpen(task)) return false
+      const kids = children(value, task.id)
+
+      return kids.length > 0 && kids.every(kid => !isOpen(kid)) && kids.some(kid => kid.status === 'completed')
+    })
+    .filter(fresh)
+  if (parents.length > 0) {
+    lines.push(
+      `Every child of ${parents.map(task => `${task.id} "${task.title}"`).join(', ')} is done: complete it so whatever waits on it can start.`,
+    )
+  }
+
+  return lines
+}
+
 /** Keeps Claude current with the graph at every boundary it has. */
 export const keepFresh = (on: On): void => {
   // Whether this conversation holds the graph as it stands. A fresh module (a new
@@ -248,6 +305,16 @@ export const keepFresh = (on: On): void => {
 
   // The marker hooks/mark-compacted.sh last left: it changes with each compaction.
   let lastMark: string | undefined
+
+  // The running main turn: real work since Claude last used the graph, all of
+  // this turn's work, whether it used the graph, and whether it was nudged.
+  let workSinceGraph = 0
+  let turnWork = 0
+  let touchedGraph = false
+  let isNudged = false
+  // What the last turn left untidy, for the next prompt; and what was already said.
+  let report: string[] = []
+  const told = new Set<string>()
 
   // On a managed machine the built-in sec-default plugin sends `classic.*` and
   // `session.compact` past every user-installed plugin, so neither tells this
@@ -297,13 +364,17 @@ export const keepFresh = (on: On): void => {
     if (e.command !== undefined) return next(e)
     // A new prompt is past any approval's exit note.
     isPlanNoted = false
+    const tidy = report
+    report = []
     const mark = await compactionMark($)
     if (mark !== lastMark) isShown = false
     lastMark = mark
     const value = await read($, graph)
     // Unchanged since Claude last saw it: nothing to attach.
-    if (isShown && value.rev === value.claudeSeen) return next(e)
-    const notes = isShown ? [] : [PROTOCOL]
+    if (isShown && value.rev === value.claudeSeen) {
+      return tidy.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), ...tidy] })
+    }
+    const notes = [...(isShown ? [] : [PROTOCOL]), ...tidy]
     isShown = true
     if (Object.keys(value.tasks).length === 0) return next({ ...e, context: [...(e.context ?? []), ...notes, EMPTY] })
     const changes = unseen(value)
@@ -320,27 +391,57 @@ export const keepFresh = (on: On): void => {
   })
 
   // Between tool calls is the boundary a running turn has: a human change is
-  // read with the next tool result, whatever the tool.
+  // read with the next tool result, whatever the tool. So is a nudge, once a
+  // turn, when real work piles up with nothing claimed.
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
     if (e.agentId !== undefined || 'deny' in ran) return ran
-    if (String(e.tool).startsWith('mcp__task-graph__') || NATIVE.includes(String(e.tool))) return ran
-    const changes = unseen(await read($, graph))
-    if (changes.length === 0) return ran
-    await seen($)
-    const note = `The human changed the shared task graph:\n${summarizeChanges(changes)}\nCall tg_next before picking new work; if your current task changed, re-read it with tg_get.`
+    const tool = String(e.tool)
+    if (tool.startsWith('mcp__task-graph__') || NATIVE.includes(tool)) {
+      touchedGraph = true
+      workSinceGraph = 0
 
-    return { ...ran, context: [...(ran.context ?? []), note] }
+      return ran
+    }
+    if (WORK_TOOLS.has(tool)) {
+      workSinceGraph += 1
+      turnWork += 1
+    }
+    const value = await read($, graph)
+    const notes: string[] = []
+    const changes = unseen(value)
+    if (changes.length > 0) {
+      await seen($)
+      notes.push(
+        `The human changed the shared task graph:\n${summarizeChanges(changes)}\nCall tg_next before picking new work; if your current task changed, re-read it with tg_get.`,
+      )
+    }
+    if (!isNudged && workSinceGraph >= NUDGE_AFTER && !isClaimedOpen(value)) {
+      isNudged = true
+      notes.push(NUDGE)
+    }
+
+    return notes.length === 0 ? ran : { ...ran, context: [...(ran.context ?? []), ...notes] }
   })
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) await update($, turnId, () => e.turnId)
+    if (e.agentId === undefined) {
+      await update($, turnId, () => e.turnId)
+      workSinceGraph = 0
+      turnWork = 0
+      touchedGraph = false
+      isNudged = false
+    }
 
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) await update($, turnId, () => null)
+    if (e.agentId === undefined) {
+      await update($, turnId, () => null)
+      // An interrupted turn is the human's to explain, not Claude's to tidy.
+      if (!e.isAborted) report = turnReport(await read($, graph), turnWork, touchedGraph, told)
+    }
 
     return next(e)
   })
